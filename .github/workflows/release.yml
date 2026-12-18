@@ -46,7 +46,7 @@ jobs:
           sudo apt-get install -y -q nasm meson ninja-build mingw-w64 autoconf automake libtool pkg-config gnupg ffmpeg
       - name: Build
         if: steps.existing.outputs.exists != 'true'
-        run: ./build.sh linux-x64 && ./build.sh windows-x64
+        run: ./build.sh linux-x64 && ./build.sh windows-x64 && ./build.sh codecs-windows-x64
       - name: Test inputs
         if: steps.existing.outputs.exists != 'true'
         run: test/inputs.sh test/inputs
@@ -57,7 +57,7 @@ jobs:
         if: steps.existing.outputs.exists != 'true'
         run: |
           set -euo pipefail
-          for target in linux-x64 windows-x64; do
+          for target in linux-x64 windows-x64 codecs-windows-x64; do
             (cd "dist/$target" && zip -q -r "../../ffmpeg-desktop-$target.zip" .)
             sha256sum "ffmpeg-desktop-$target.zip" | tee "ffmpeg-desktop-$target.zip.sha256"
           done
@@ -89,6 +89,11 @@ jobs:
           set -euo pipefail
           mkdir -p win && unzip -q ffmpeg-desktop-windows-x64.zip -d win
           test/smoke.sh win/ffmpeg.exe test/inputs
+      - name: Smoke-test caper-codecs.dll
+        run: |
+          set -euo pipefail
+          mkdir -p codecs && unzip -q ffmpeg-desktop-codecs-windows-x64.zip -d codecs
+          python test/codecs.py codecs/caper-codecs.dll test/inputs
 
   release:
     needs: [build, windows]
@@ -105,4 +110,4 @@ jobs:
           tag="${{ needs.build.outputs.tag }}"
           gh release create "$tag" ffmpeg-desktop-*.zip ffmpeg-desktop-*.zip.sha256 \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" \
-            --notes "Trimmed static FFmpeg for Caper desktop (linux-x64, windows-x64). GPL-2.0-or-later; licences and SOURCES.txt inside each zip. SHA-256: $(cat ffmpeg-desktop-*.zip.sha256 | tr '\n' ' ')"
+            --notes "Trimmed static FFmpeg for Caper desktop (linux-x64, windows-x64; GPL-2.0-or-later) and caper-codecs.dll (codecs-windows-x64; FFmpeg's HEVC, VP9 and VP8 decoders, LGPL-2.1-or-later). Licences and SOURCES.txt inside each zip. SHA-256: $(cat ffmpeg-desktop-*.zip.sha256 | tr '\n' ' ')"

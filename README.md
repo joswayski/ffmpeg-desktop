@@ -20,19 +20,23 @@ a separate program to:
 | Targets | `linux-x64` (glibc), `windows-x64` (mingw-w64, no DLLs; adds Windows' Media Foundation H.264 encoder) |
 | Contents | Only the demuxers, decoders, encoders, muxers, filters and protocols listed in `build.sh`; no TLS, no ffprobe/ffplay |
 | Size | ≈16.6 MB stripped on Linux (6.1 MB gzipped) |
+| `codecs-windows-x64` | `caper-codecs.dll` for Caper's Windows media helper, which loads it at run time: FFmpeg's HEVC, VP9 and VP8 decoders on the GPU through Direct3D 11, else on every core, behind the small C API in `codecs/caper_codecs.c` (≈4.7 MB, 1.1 MB compressed) |
 
 Every source is pinned by SHA-256 (or tag and commit) in `build.sh`.
 
 ## Licence
 
-x264 is GPL, so these builds are **GPL-2.0-or-later**. Each zip carries the
+x264 is GPL, so the FFmpeg executables are **GPL-2.0-or-later**. Caper runs
+them as separate programs and does not link them. `caper-codecs.dll` links
+only FFmpeg's LGPL parts (its build refuses a GPL configuration), so it and
+`codecs/caper_codecs.c` are **LGPL-2.1-or-later**; Caper loads it at run
+time and anyone may replace it with their own build. Each zip carries the
 licence texts, `SOURCES.txt` with the exact source links, and this build
-recipe (`licenses/build-recipe.sh`). Caper runs the executable as a separate
-program and does not link it.
+recipe (`licenses/build-recipe.sh`).
 
 ## Releases
 
-Every push to `main` builds both targets on GitHub's Ubuntu runner,
+Every push to `main` builds all three targets on GitHub's Ubuntu runner,
 smoke-tests the Linux build there and the Windows build on a Windows runner
 (`test/smoke.sh`: the app's exact compress, poster, playback, AVIF,
 tiled-HEIC and loopback-HTTP commands, with inputs from `test/inputs.sh`), and publishes

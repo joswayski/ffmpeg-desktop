@@ -9,8 +9,14 @@
 #   - decode AVIF/HEIC photos for uploads and the viewer (dav1d, HEVC, and
 #     xstack for the tile grids iPhone cameras save HEIC photos as).
 #
-# Usage: ./build.sh linux-x64 | windows-x64   (both build on x86_64 Linux;
-# windows-x64 cross-compiles with mingw-w64.)
+# Usage: ./build.sh linux-x64 | windows-x64 | codecs-windows-x64   (all build
+# on x86_64 Linux; the Windows ones cross-compile with mingw-w64.)
+#
+# codecs-windows-x64 is not an executable: caper-codecs.dll, FFmpeg's HEVC,
+# VP9 and VP8 decoders (GPU through Direct3D 11, else every core) behind the
+# small C API in codecs/caper_codecs.c, for Caper's Windows media helper,
+# which loads it at run time. It links only LGPL parts of FFmpeg, so it is
+# LGPL-2.1-or-later.
 #
 # Sources are exact upstream releases pinned below: FFmpeg by tarball SHA-256
 # and its release signature (key pinned by fingerprint), dav1d by VideoLAN's
@@ -36,13 +42,14 @@ X264_SHA=6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224
 ZIMG_TAG=release-3.0.6
 ZIMG_COMMIT=f819b14e8f39d1282400b0d9543e8ef73c1b2bbd
 # Bump to publish a new build of the same versions (flags or script changes).
-RELEASE_REVISION=2
+RELEASE_REVISION=3
 
 TARGET="${1:-}"
 case "$TARGET" in
   linux-x64) CROSS=() HOST="" EXE="" ;;
-  windows-x64) CROSS=(--cross-prefix=x86_64-w64-mingw32- --arch=x86_64 --target-os=mingw32) HOST=x86_64-w64-mingw32 EXE=.exe ;;
-  *) echo "usage: $0 linux-x64|windows-x64" >&2; exit 2 ;;
+  windows-x64 | codecs-windows-x64)
+    CROSS=(--cross-prefix=x86_64-w64-mingw32- --arch=x86_64 --target-os=mingw32) HOST=x86_64-w64-mingw32 EXE=.exe ;;
+  *) echo "usage: $0 linux-x64|windows-x64|codecs-windows-x64" >&2; exit 2 ;;
 esac
 if [[ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]]; then
   echo "build.sh: build on x86_64 Linux (windows-x64 cross-compiles with mingw-w64)." >&2
@@ -70,7 +77,9 @@ fetch() { # url archive sha256
 # Development only: CAPER_FFMPEG_SYSTEM_DEPS=1 links the build host's static
 # libx264.a, libzimg.a and libdav1d.a (for example Ubuntu's -dev packages)
 # instead of building the pinned ones. Releases never use it.
-if [[ "${CAPER_FFMPEG_SYSTEM_DEPS:-0}" == 1 ]]; then
+if [[ "$TARGET" == codecs-* ]]; then
+  : # FFmpeg's own decoders only.
+elif [[ "${CAPER_FFMPEG_SYSTEM_DEPS:-0}" == 1 ]]; then
   [[ "$TARGET" == linux-x64 ]] || { echo "build.sh: system deps exist only for linux-x64." >&2; exit 2; }
   # Static archives only, so the measured size matches a release build.
   mkdir -p "$PREFIX/lib/pkgconfig"
@@ -146,6 +155,42 @@ gpg --batch --status-fd 1 --verify "$ROOT/.build/ffmpeg-$FFMPEG_VERSION.tar.xz.a
 rm -rf "$GNUPGHOME"
 mkdir -p "$BUILD/ffmpeg"
 tar -xJf "$ROOT/.build/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$BUILD/ffmpeg" --strip-components=1
+
+if [[ "$TARGET" == codecs-windows-x64 ]]; then
+  (
+    cd "$BUILD/ffmpeg"
+    ./configure --prefix="$PREFIX" "${CROSS[@]}" \
+      --enable-static --disable-shared \
+      --disable-autodetect --disable-everything --disable-doc --disable-debug --disable-programs \
+      --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale --disable-swresample \
+      --enable-w32threads --enable-d3d11va \
+      --enable-decoder=hevc,vp9,vp8 \
+      --enable-hwaccel=hevc_d3d11va,hevc_d3d11va2,vp9_d3d11va,vp9_d3d11va2
+    # LGPL only: refuse a configuration that pulled in anything GPL.
+    grep -q '^#define CONFIG_GPL 0' config.h
+    make -j"$JOBS" && make install
+  )
+  libs="$(PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --static --libs-only-l libavcodec |
+    sed 's/-lavcodec//; s/-lavutil//')"
+  # Static libgcc: the DLL needs only Windows' own DLLs. Only the
+  # caper_codecs_* functions are exported.
+  # shellcheck disable=SC2086
+  "$HOST-gcc" -shared -O2 -o "$OUT/caper-codecs.dll" "$ROOT/codecs/caper_codecs.c" -I"$PREFIX/include" \
+    -Wl,--exclude-all-symbols "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libavutil.a" $libs -static -static-libgcc
+  "$HOST-strip" "$OUT/caper-codecs.dll"
+  mkdir -p "$OUT/licenses"
+  cp "$BUILD/ffmpeg/COPYING.LGPLv2.1" "$OUT/licenses/FFmpeg-COPYING.LGPLv2.1"
+  cp "$BUILD/ffmpeg/LICENSE.md" "$OUT/licenses/FFmpeg-LICENSE.md"
+  cp "$ROOT/codecs/caper_codecs.c" "$OUT/licenses/caper_codecs.c"
+  cp "$ROOT/build.sh" "$OUT/licenses/build-recipe.sh"
+  cat > "$OUT/SOURCES.txt" <<EOF
+FFmpeg $FFMPEG_VERSION  https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz  sha256 $FFMPEG_SHA
+caper_codecs.c  licenses/caper_codecs.c, https://github.com/joswayski/ffmpeg-desktop/blob/main/codecs/caper_codecs.c
+Build recipe: https://github.com/joswayski/ffmpeg-desktop/blob/main/build.sh (release r$RELEASE_REVISION)
+EOF
+  ls -l "$OUT/caper-codecs.dll"
+  exit 0
+fi
 
 # Only the formats phones, cameras, screen recorders and browsers produce.
 # Inputs a trimmed build cannot read upload unchanged / open in the browser.
