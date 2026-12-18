@@ -87,12 +87,12 @@ jobs:
       - name: Smoke-test Windows (Media Foundation and x264)
         run: |
           set -euo pipefail
-          mkdir -p win && unzip -q ffmpeg-desktop-windows-x64.zip -d win
+          python -m zipfile -e ffmpeg-desktop-windows-x64.zip win
           test/smoke.sh win/ffmpeg.exe test/inputs
       - name: Smoke-test caper-codecs.dll
         run: |
           set -euo pipefail
-          mkdir -p codecs && unzip -q ffmpeg-desktop-codecs-windows-x64.zip -d codecs
+          python -m zipfile -e ffmpeg-desktop-codecs-windows-x64.zip codecs
           python test/codecs.py codecs/caper-codecs.dll test/inputs
 
   release:
