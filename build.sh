@@ -42,7 +42,7 @@ X264_SHA=6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224
 ZIMG_TAG=release-3.0.6
 ZIMG_COMMIT=f819b14e8f39d1282400b0d9543e8ef73c1b2bbd
 # Bump to publish a new build of the same versions (flags or script changes).
-RELEASE_REVISION=5
+RELEASE_REVISION=6
 
 TARGET="${1:-}"
 case "$TARGET" in

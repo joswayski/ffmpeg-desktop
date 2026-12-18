@@ -145,16 +145,29 @@ static DXGI_COLOR_SPACE_TYPE space_of(const AVFrame *picture)
     }
 }
 
-/* The same primaries and matrix with an SDR curve, for drivers that take no
- * HDR curve: it only labels the values the same way in and out. */
-static DXGI_COLOR_SPACE_TYPE sdr_label(DXGI_COLOR_SPACE_TYPE space)
+/* How to label `space` to the processor, `index` 0 first. The label is the
+ * same on input and output, so the processor converts nothing whichever it
+ * is; drivers just accept some labels and not others. 0: the colour space
+ * itself. 1: its primaries and matrix with an SDR curve. 2: BT.709 at the
+ * same range, which every driver takes (some refuse all BT.2020 labels). */
+static DXGI_COLOR_SPACE_TYPE label_of(DXGI_COLOR_SPACE_TYPE space, int index)
 {
-    if (space == DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020)
-        return DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020;
-    if (space == DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020
-        || space == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020)
-        return DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020;
-    return space;
+    int full = space == DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020
+               || space == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020
+               || space == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
+               || space == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709;
+    if (index == 0)
+        return space;
+    if (index == 1) {
+        if (space == DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020)
+            return DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020;
+        if (space == DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020
+            || space == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020)
+            return DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020;
+        return space;
+    }
+    return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
 }
 
 /* With CAPER_CODECS_LOG set, why the card does or does not shrink. */
@@ -203,6 +216,7 @@ static int shrink_setup(Decoder *decoder, AVHWFramesContext *pictures,
     AVHWFramesContext *frames;
     UINT in_support = 0, out_support = 0;
     BOOL same = FALSE;
+    int index;
     HRESULT result;
     shrink_release(shrink);
     result = ID3D11VideoDevice_CreateVideoProcessorEnumerator(device->video_device, &content,
@@ -230,22 +244,17 @@ static int shrink_setup(Decoder *decoder, AVHWFramesContext *pictures,
         note("no colour-space interfaces (before Windows 8.1)");
         return -1;
     }
-    /* The colour space unchanged on both sides, so nothing converts. */
-    shrink->label = space;
-    if (FAILED(ID3D11VideoProcessorEnumerator1_CheckVideoProcessorFormatConversion(
-            enumerator1, texture->Format, space, out_format, space, &same))
-        || !same) {
-        shrink->label = sdr_label(space);
-        same = FALSE;
-        if (shrink->label == space
-            || FAILED(ID3D11VideoProcessorEnumerator1_CheckVideoProcessorFormatConversion(
+    /* The same label on both sides, so nothing converts. */
+    for (index = 0; index < 3 && !same; index++) {
+        shrink->label = label_of(space, index);
+        if (FAILED(ID3D11VideoProcessorEnumerator1_CheckVideoProcessorFormatConversion(
                 enumerator1, texture->Format, shrink->label, out_format, shrink->label, &same)))
             same = FALSE;
     }
     ID3D11VideoProcessorEnumerator1_Release(enumerator1);
     if (!same) {
-        note("video processor keeps no colour space %d (or %d) from format %d to %d", space,
-             sdr_label(space), texture->Format, out_format);
+        note("video processor takes no label for colour %d from format %d to %d", space,
+             texture->Format, out_format);
         return -1;
     }
     result = ID3D11VideoDevice_CreateVideoProcessor(device->video_device, shrink->enumerator, 0,
