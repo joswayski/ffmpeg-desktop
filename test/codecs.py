@@ -47,9 +47,11 @@ def ivf_frames(data):
     return frames
 
 
-def decode(codecs, name, units, gpu):
+def decode(codecs, name, units, gpu, shrink=None):
     decoder = codecs.caper_codecs_open(name.encode(), None, 0, 0, gpu)
     assert decoder, f"{name}: open"
+    if shrink:
+        codecs.caper_codecs_set_output(decoder, *shrink)
     frames, frame = [], Frame()
 
     def drain():
@@ -75,6 +77,7 @@ def main(library, inputs):
     codecs.caper_codecs_open.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_int, C.c_int]
     codecs.caper_codecs_send.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.c_int64]
     codecs.caper_codecs_receive.argtypes = [C.c_void_p, C.POINTER(Frame)]
+    codecs.caper_codecs_set_output.argtypes = [C.c_void_p, C.c_int, C.c_int]
     for name in ("hardware", "close"):
         getattr(codecs, f"caper_codecs_{name}").argtypes = [C.c_void_p]
     assert codecs.caper_codecs_version() == 1
@@ -88,6 +91,13 @@ def main(library, inputs):
         assert sorted(f[0] for f in frames) == [index * 333_333 for index in range(len(hevc))]
         frames = decode(codecs, "vp9", vp9, gpu)
         assert len(frames) == len(vp9) == 30 and frames[0][1:4] == (640, 360, 8), frames[:1]
+        # Asked for 1280x720: the graphics card shrinks its pictures, keeping
+        # depth and colour; the processor's keep their size.
+        frames = decode(codecs, "hevc", hevc, gpu, (1280, 720))
+        assert len(frames) == 30, len(frames)
+        for frame in frames:
+            size = (1280, 720) if frame[5] else (3840, 2160)
+            assert frame[1:5] == (*size, 10, 18), frame
     print("caper-codecs: ok")
 
 

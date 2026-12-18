@@ -11,12 +11,19 @@
  * Frames come out in display order with the packet times they were sent
  * with. A frame's planes stay valid until the next call on its decoder.
  */
+#ifdef _WIN32
+#define COBJMACROS
+#include <d3d11_1.h>
+#endif
 #include <stdint.h>
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
+#ifdef _WIN32
+#include <libavutil/hwcontext_d3d11va.h>
+#endif
 
 #ifdef _WIN32
 #define API __declspec(dllexport)
@@ -24,7 +31,8 @@
 #define API __attribute__((visibility("default")))
 #endif
 
-/* Bumped whenever a signature or CaperFrame changes. */
+/* Bumped whenever a signature or CaperFrame changes. Functions added later
+ * (caper_codecs_set_output) leave it alone: callers look them up by name. */
 #define CAPER_CODECS_API 1
 
 typedef struct CaperFrame {
@@ -47,6 +55,29 @@ typedef struct CaperFrame {
     int32_t hardware;
 } CaperFrame;
 
+#ifdef _WIN32
+/* Shrinking pictures on the graphics card, with Direct3D 11's video
+ * processor (as mpv's and VLC's d3d11 outputs scale). */
+typedef struct Shrink {
+    /* What the processor was made for. */
+    UINT in_width, in_height;
+    int out_width, out_height;
+    DXGI_FORMAT format;
+    /* The pictures' colour space, and how the processor is told it. */
+    DXGI_COLOR_SPACE_TYPE space, label;
+    ID3D11VideoProcessorEnumerator *enumerator;
+    ID3D11VideoProcessor *processor;
+    ID3D11VideoContext1 *context;
+    /* Shrunk pictures' textures, and the one just made. */
+    AVBufferRef *frames;
+    AVFrame *frame;
+} Shrink;
+
+/* Windows 8.1's ID3D11VideoContext1 and ID3D11VideoProcessorEnumerator1. */
+static const IID context1_iid = {0xa7f026da, 0xa5f8, 0x4487, {0xa5, 0x64, 0x15, 0xe3, 0x43, 0x57, 0x65, 0x1e}};
+static const IID enumerator1_iid = {0x465217f2, 0x5568, 0x43cf, {0xb5, 0xb9, 0xf6, 0x1d, 0x54, 0x53, 0x1c, 0xa1}};
+#endif
+
 typedef struct Decoder {
     AVCodecContext *context;
     AVPacket *packet;
@@ -59,9 +90,225 @@ typedef struct Decoder {
     int skip_top;
     /* The highest HEVC temporal layer seen so far. */
     int top;
+    /* caper_codecs_set_output's size; 0 for full size. */
+    int out_width, out_height;
+#ifdef _WIN32
+    Shrink shrink;
+    /* The card could not shrink: copy pictures whole from now on. */
+    int shrink_failed;
+#endif
 } Decoder;
 
 API int caper_codecs_version(void) { return CAPER_CODECS_API; }
+
+#ifdef _WIN32
+static void shrink_release(Shrink *shrink)
+{
+    av_frame_free(&shrink->frame);
+    av_buffer_unref(&shrink->frames);
+    if (shrink->processor)
+        ID3D11VideoProcessor_Release(shrink->processor);
+    if (shrink->enumerator)
+        ID3D11VideoProcessorEnumerator_Release(shrink->enumerator);
+    if (shrink->context)
+        ID3D11VideoContext1_Release(shrink->context);
+    memset(shrink, 0, sizeof *shrink);
+}
+
+/* The picture's colour space as DXGI names it. The processor gets it for
+ * both its input and its output, so it only resizes: Caper converts colour
+ * (and tone maps HDR) itself, as for pictures decoded on the processor. */
+static DXGI_COLOR_SPACE_TYPE space_of(const AVFrame *picture)
+{
+    int full = picture->color_range == AVCOL_RANGE_JPEG;
+    if (picture->color_trc == AVCOL_TRC_ARIB_STD_B67)
+        return full ? DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020
+                    : DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020;
+    if (picture->color_trc == AVCOL_TRC_SMPTE2084)
+        return DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
+    switch (picture->colorspace) {
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+        return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020
+                    : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+        return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
+                    : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
+    default:
+        return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                    : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+    }
+}
+
+/* The same primaries and matrix with an SDR curve, for drivers that take no
+ * HDR curve: it only labels the values the same way in and out. */
+static DXGI_COLOR_SPACE_TYPE sdr_label(DXGI_COLOR_SPACE_TYPE space)
+{
+    if (space == DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020)
+        return DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020;
+    if (space == DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020
+        || space == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020)
+        return DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020;
+    return space;
+}
+
+/* Makes the processor for pictures in `texture`'s size and format, shrunk to
+ * the decoder's output size. 0 when it can. */
+static int shrink_setup(Decoder *decoder, AVHWFramesContext *pictures,
+                        const D3D11_TEXTURE2D_DESC *texture, DXGI_COLOR_SPACE_TYPE space)
+{
+    Shrink *shrink = &decoder->shrink;
+    AVD3D11VADeviceContext *device = pictures->device_ctx->hwctx;
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC content = {
+        .InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        .InputWidth = texture->Width,
+        .InputHeight = texture->Height,
+        .OutputWidth = decoder->out_width,
+        .OutputHeight = decoder->out_height,
+        .Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    };
+    const UINT both = D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT
+                      | D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT;
+    ID3D11VideoProcessorEnumerator1 *enumerator1 = NULL;
+    AVHWFramesContext *frames;
+    UINT support = 0;
+    BOOL same = FALSE;
+    shrink_release(shrink);
+    if (FAILED(ID3D11VideoDevice_CreateVideoProcessorEnumerator(device->video_device, &content,
+                                                                &shrink->enumerator))
+        || FAILED(ID3D11VideoProcessorEnumerator_CheckVideoProcessorFormat(
+            shrink->enumerator, texture->Format, &support))
+        || (support & both) != both
+        || FAILED(ID3D11VideoContext_QueryInterface(device->video_context, &context1_iid,
+                                                    (void **)&shrink->context))
+        || FAILED(ID3D11VideoProcessorEnumerator_QueryInterface(shrink->enumerator, &enumerator1_iid,
+                                                                (void **)&enumerator1)))
+        return -1;
+    /* The colour space unchanged on both sides, so nothing converts. */
+    shrink->label = space;
+    if (FAILED(ID3D11VideoProcessorEnumerator1_CheckVideoProcessorFormatConversion(
+            enumerator1, texture->Format, space, texture->Format, space, &same))
+        || !same) {
+        shrink->label = sdr_label(space);
+        same = FALSE;
+        if (shrink->label == space
+            || FAILED(ID3D11VideoProcessorEnumerator1_CheckVideoProcessorFormatConversion(
+                enumerator1, texture->Format, shrink->label, texture->Format, shrink->label,
+                &same)))
+            same = FALSE;
+    }
+    ID3D11VideoProcessorEnumerator1_Release(enumerator1);
+    if (!same)
+        return -1;
+    if (FAILED(ID3D11VideoDevice_CreateVideoProcessor(device->video_device, shrink->enumerator, 0,
+                                                      &shrink->processor)))
+        return -1;
+    /* Shrunk pictures in textures of their own, reused as they come back. */
+    shrink->frames = av_hwframe_ctx_alloc(pictures->device_ref);
+    if (!shrink->frames)
+        return -1;
+    frames = (AVHWFramesContext *)shrink->frames->data;
+    frames->format = AV_PIX_FMT_D3D11;
+    frames->sw_format = pictures->sw_format;
+    frames->width = decoder->out_width;
+    frames->height = decoder->out_height;
+    ((AVD3D11VAFramesContext *)frames->hwctx)->BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (av_hwframe_ctx_init(shrink->frames) < 0 || !(shrink->frame = av_frame_alloc()))
+        return -1;
+    shrink->in_width = texture->Width;
+    shrink->in_height = texture->Height;
+    shrink->out_width = decoder->out_width;
+    shrink->out_height = decoder->out_height;
+    shrink->format = texture->Format;
+    shrink->space = space;
+    return 0;
+}
+
+/* The decoded `picture` shrunk on the graphics card to the output size, or
+ * NULL to copy it whole: no smaller size was asked for, or the card cannot
+ * (it then never tries again for this decoder). */
+static AVFrame *shrink(Decoder *decoder, AVFrame *picture)
+{
+    Shrink *shrink = &decoder->shrink;
+    AVHWFramesContext *pictures = (AVHWFramesContext *)picture->hw_frames_ctx->data;
+    AVD3D11VADeviceContext *device;
+    ID3D11Texture2D *texture = (ID3D11Texture2D *)picture->data[0];
+    ID3D11VideoProcessorInputView *input = NULL;
+    ID3D11VideoProcessorOutputView *output = NULL;
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_view = {
+        .ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D,
+        .Texture2D.ArraySlice = (UINT)(intptr_t)picture->data[1],
+    };
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output_view = {
+        .ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D,
+    };
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {.Enable = TRUE};
+    D3D11_TEXTURE2D_DESC described;
+    DXGI_COLOR_SPACE_TYPE space;
+    RECT source, target;
+    HRESULT result;
+    int width = decoder->out_width, height = decoder->out_height;
+    if (decoder->shrink_failed || width <= 0 || height <= 0
+        || pictures->device_ctx->type != AV_HWDEVICE_TYPE_D3D11VA
+        || (int64_t)width * height >= (int64_t)picture->width * picture->height)
+        return NULL;
+    device = pictures->device_ctx->hwctx;
+    space = space_of(picture);
+    ID3D11Texture2D_GetDesc(texture, &described);
+    if (!shrink->processor || described.Width != shrink->in_width
+        || described.Height != shrink->in_height || described.Format != shrink->format
+        || width != shrink->out_width || height != shrink->out_height || space != shrink->space)
+        if (shrink_setup(decoder, pictures, &described, space) < 0)
+            goto fail;
+    av_frame_unref(shrink->frame);
+    if (av_hwframe_get_buffer(shrink->frames, shrink->frame, 0) < 0)
+        goto fail;
+    /* Only the visible picture: decoded textures carry padding rows. */
+    source = (RECT){(LONG)picture->crop_left, (LONG)picture->crop_top,
+                    (LONG)picture->crop_left + picture->width,
+                    (LONG)picture->crop_top + picture->height};
+    target = (RECT){0, 0, width, height};
+    device->lock(device->lock_ctx);
+    result = ID3D11VideoDevice_CreateVideoProcessorInputView(
+        device->video_device, (ID3D11Resource *)texture, shrink->enumerator, &input_view, &input);
+    if (SUCCEEDED(result))
+        result = ID3D11VideoDevice_CreateVideoProcessorOutputView(
+            device->video_device, (ID3D11Resource *)shrink->frame->data[0], shrink->enumerator,
+            &output_view, &output);
+    if (SUCCEEDED(result)) {
+        ID3D11VideoContext *video = device->video_context;
+        ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(video, shrink->processor, 0,
+                                                              D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        ID3D11VideoContext_VideoProcessorSetStreamSourceRect(video, shrink->processor, 0, TRUE, &source);
+        ID3D11VideoContext_VideoProcessorSetStreamDestRect(video, shrink->processor, 0, TRUE, &target);
+        ID3D11VideoContext_VideoProcessorSetOutputTargetRect(video, shrink->processor, TRUE, &target);
+        /* No denoising or sharpening of the driver's own. */
+        ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode(video, shrink->processor, 0, FALSE);
+        ID3D11VideoContext1_VideoProcessorSetStreamColorSpace1(shrink->context, shrink->processor, 0,
+                                                       shrink->label);
+        ID3D11VideoContext1_VideoProcessorSetOutputColorSpace1(shrink->context, shrink->processor, shrink->label);
+        stream.pInputSurface = input;
+        result = ID3D11VideoContext_VideoProcessorBlt(video, shrink->processor, output, 0, 1, &stream);
+    }
+    device->unlock(device->lock_ctx);
+    if (input)
+        ID3D11VideoProcessorInputView_Release(input);
+    if (output)
+        ID3D11VideoProcessorOutputView_Release(output);
+    if (FAILED(result) || av_frame_copy_props(shrink->frame, picture) < 0)
+        goto fail;
+    shrink->frame->width = width;
+    shrink->frame->height = height;
+    shrink->frame->crop_left = shrink->frame->crop_top = 0;
+    shrink->frame->crop_right = shrink->frame->crop_bottom = 0;
+    return shrink->frame;
+fail:
+    decoder->shrink_failed = 1;
+    shrink_release(shrink);
+    return NULL;
+}
+#endif
 
 static enum AVPixelFormat pick(AVCodecContext *context, const enum AVPixelFormat *formats)
 {
@@ -90,6 +337,9 @@ API void caper_codecs_close(void *handle)
     Decoder *decoder = handle;
     if (!decoder)
         return;
+#ifdef _WIN32
+    shrink_release(&decoder->shrink);
+#endif
     avcodec_free_context(&decoder->context);
     av_packet_free(&decoder->packet);
     av_frame_free(&decoder->frame);
@@ -213,6 +463,21 @@ API int caper_codecs_skip_top_layer(void *handle, int skip)
     return decoder->context->codec_id == AV_CODEC_ID_HEVC && decoder->top > 0;
 }
 
+/*
+ * Pictures the graphics card decodes come out shrunk there to `width` by
+ * `height` (rounded down to even; 0 for full size) when that is smaller,
+ * before they are copied: copying a 4K picture to the processor costs more
+ * than decoding it. Colour stays as decoded. Pictures decoded on the
+ * processor, or that the card cannot shrink, keep their size, so read the
+ * size of each. Added after version 1; look it up by name.
+ */
+API void caper_codecs_set_output(void *handle, int width, int height)
+{
+    Decoder *decoder = handle;
+    decoder->out_width = width > 0 ? width & ~1 : 0;
+    decoder->out_height = height > 0 ? height & ~1 : 0;
+}
+
 /* Forgets buffered pictures, for a seek. The parameter sets stay. */
 API void caper_codecs_reset(void *handle) { avcodec_flush_buffers(((Decoder *)handle)->context); }
 
@@ -238,7 +503,13 @@ API int caper_codecs_receive(void *handle, CaperFrame *out)
         return -2;
     memset(out, 0, sizeof *out);
     if (picture->hw_frames_ctx) {
-        if (av_hwframe_transfer_data(decoder->software, picture, 0) < 0
+        AVFrame *source = picture;
+#ifdef _WIN32
+        AVFrame *shrunk = shrink(decoder, picture);
+        if (shrunk)
+            source = shrunk;
+#endif
+        if (av_hwframe_transfer_data(decoder->software, source, 0) < 0
             || av_frame_copy_props(decoder->software, picture) < 0)
             return -2;
         picture = decoder->software;

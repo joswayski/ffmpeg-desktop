@@ -20,7 +20,7 @@ a separate program to:
 | Targets | `linux-x64` (glibc), `windows-x64` (mingw-w64, no DLLs; adds Windows' Media Foundation H.264 encoder) |
 | Contents | Only the demuxers, decoders, encoders, muxers, filters and protocols listed in `build.sh`; no TLS, no ffprobe/ffplay |
 | Size | ≈16.6 MB stripped on Linux (6.1 MB gzipped) |
-| `codecs-windows-x64` | `caper-codecs.dll` for Caper's Windows media helper, which loads it at run time: FFmpeg's HEVC, VP9 and VP8 decoders on the GPU through Direct3D 11, else on every core, behind the small C API in `codecs/caper_codecs.c` (≈4.7 MB, 1.1 MB compressed) |
+| `codecs-windows-x64` | `caper-codecs.dll` for Caper's Windows media helper, which loads it at run time: FFmpeg's HEVC, VP9 and VP8 decoders on the GPU through Direct3D 11, else on every core, with GPU pictures optionally shrunk on the card before they are copied, behind the small C API in `codecs/caper_codecs.c` (≈4.7 MB, 1.1 MB compressed) |
 
 Every source is pinned by SHA-256 (or tag and commit) in `build.sh`.
 
